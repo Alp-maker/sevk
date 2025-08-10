@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<title>Sevkiyat Takvimi</title>
+<style>
+  body { font-family: Arial, sans-serif; margin: 20px; }
+  .calendar { display: grid; grid-template-columns: repeat(7, 1fr); gap: 5px; margin-bottom: 20px; }
+  .day { padding: 10px; text-align: center; border: 1px solid #ccc; cursor: pointer; user-select:none; }
+  .day.disabled { background: #f0f0f0; color: #999; cursor: not-allowed; }
+  .day.selected { background: #007bff; color: white; }
+  .controls { margin-bottom: 10px; }
+  .upload-section { margin-top: 20px; }
+  .upload-section input { display: block; margin: 5px 0; }
+  #fileList { margin-top: 10px; }
+  #fileList div { background: #eef; margin: 3px 0; padding: 5px; border-radius: 3px; font-size: 14px; }
+  button { cursor: pointer; }
+</style>
+</head>
+<body>
+
+<h1>📦 Sevkiyat Takvimi</h1>
+<div class="controls">
+  <button onclick="changeMonth(-1)">⟵ Önceki</button>
+  <span id="monthLabel"></span>
+  <button onclick="changeMonth(1)">Sonraki ⟶</button>
+</div>
+<div class="calendar" id="daysGrid"></div>
+
+<div class="upload-section" id="uploadSection" style="display:none;">
+  <h2 id="selectedDateLabel"></h2>
+  <div id="fileInputs"></div>
+  <button onclick="downloadAll()">📥 Tümünü İndir</button>
+  <h3>Yüklenen Dosyalar</h3>
+  <div id="fileList"></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/FileSaver.js/2.0.5/FileSaver.min.js"></script>
+<script>
+const DB_NAME = "SevkiyatTakvimiDB";
+const DB_VERSION = 1;
+const STORE_NAME = "files";
+
+let db;
+let viewDate = new Date();
+let selectedDate = null;
+
+const monthLabel = document.getElementById("monthLabel");
+const daysGrid = document.getElementById("daysGrid");
+const uploadSection = document.getElementById("uploadSection");
+const selectedDateLabel = document.getElementById("selectedDateLabel");
+const fileInputsDiv = document.getElementById("fileInputs");
+const fileListDiv = document.getElementById("fileList");
+
+function openDB(){
+  return new Promise((resolve, reject)=>{
+    const request = indexedDB.open(DB_NAME, DB_VERSION);
+    request.onerror = ()=> reject(request.error);
+    request.onsuccess = ()=>{
+      db = request.result;
+      resolve();
+    };
+    request.onupgradeneeded = e=>{
+      db = e.target.result;
+      if(!db.objectStoreNames.contains(STORE_NAME)){
+        const store = db.createObjectStore(STORE_NAME, { keyPath: ["date","index"] });
+        store.createIndex("date", "date", { unique: false });
+      }
+    };
+  });
+}
+
+function saveFile(dateKey, index, file){
+  return new Promise((resolve, reject)=>{
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+
+    // Dosyayı blob olarak kaydet
+    const obj = { date: dateKey, index: index, name: file.name, type: file.type, data: file };
+    const request = store.put(obj);
+    request.onsuccess = ()=> resolve();
+    request.onerror = ()=> reject(request.error);
+  });
+}
+
+function deleteFile(dateKey, index){
+  return new Promise((resolve, reject)=>{
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    const request = store.delete([dateKey, index]);
+    request.onsuccess = ()=> resolve();
+    request.onerror = ()=> reject(request.error);
+  });
+}
+
+function getFilesByDate(dateKey){
+  return new Promise((resolve, reject)=>{
+    const tx = db.transaction(STORE_NAME, "readonly");
+    const store = tx.objectStore(STORE_NAME);
+    const index = store.index("date");
+    const range = IDBKeyRange.only(dateKey);
+    const files = [];
+    index.openCursor(range).onsuccess = e=>{
+      const cursor = e.target.result;
+      if(cursor){
+        files.push(cursor.value);
+        cursor.continue();
+      } else {
+        resolve(files.sort((a,b)=>a.index-b.index));
+      }
+    };
+    tx.onerror = ()=> reject(tx.error);
+  });
+}
+
+function renderCalendar(){
+  daysGrid.innerHTML='';
+  const year = viewDate.getFullYear();
+  const month = viewDate.getMonth();
+
+  monthLabel.textContent = viewDate.toLocaleString('tr-TR',{month:'long', year:'numeric'});
+
+  const firstDay = new Date(year, month, 1);
+  let startWeekday = firstDay.getDay();
+  if(startWeekday === 0) startWeekday = 7; // Pazar=7
+
+  const leadingBlanks = startWeekday - 1;
+  const daysInMonth = new Date(year, month+1, 0).getDate();
+
+  for(let i=0;i<leadingBlanks;i++){
+    const el=document.createElement('div');
+    el.className='day disabled';
+    daysGrid.appendChild(el);
+  }
+
+  for(let d=1; d<=daysInMonth; d++){
+    const dt = new Date(year, month, d);
+    let wd = dt.getDay(); if(wd === 0) wd = 7;
+    const el=document.createElement('div');
+    el.className='day';
+    el.textContent = d;
+
+    if(wd === 7){
+      el.classList.add('disabled');
+    } else {
+      el.addEventListener('click', ()=> selectDay(dt, el));
+    }
+
+    if(selectedDate && dt.toDateString() === selectedDate.toDateString()){
+      el.classList.add('selected');
+    }
+    daysGrid.appendChild(el);
+  }
+}
+
+async function changeMonth(offset){
+  viewDate.setMonth(viewDate.getMonth() + offset);
+  selectedDate = null;
+  uploadSection.style.display = 'none';
+  await renderCalendar();
+}
+
+async function selectDay(date, element){
+  selectedDate = date;
+  document.querySelectorAll('.day').forEach(d=>d.classList.remove('selected'));
+  element.classList.add('selected');
+  selectedDateLabel.textContent = date.toLocaleDateString('tr-TR');
+  await showUploadInputs();
+}
+
+async function showUploadInputs(){
+  uploadSection.style.display = 'block';
+  fileInputsDiv.innerHTML = '';
+  fileListDiv.innerHTML = '';
+  const dateKey = selectedDate.toISOString().split('T')[0];
+  const files = await getFilesByDate(dateKey);
+
+  if(files.length === 0){
+    fileListDiv.textContent = "Henüz dosya yüklenmedi.";
+  } else {
+    files.forEach(f=>{
+      const div = document.createElement('div');
+      div.textContent = f.name;
+      div.title = "Dosyayı silmek için tıkla";
+      div.style.cursor = "pointer";
+      div.onclick = async ()=>{
+        if(confirm(`"${f.name}" dosyasını silmek istiyor musun?`)){
+          await deleteFile(dateKey, f.index);
+          await showUploadInputs();
+        }
+      };
+      fileListDiv.appendChild(div);
+    });
+  }
+
+  for(let i=0;i<10;i++){
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.addEventListener('change', async e => {
+      const file = e.target.files[0];
+      if(file){
+        await saveFile(dateKey, i, file);
+        await showUploadInputs();
+      }
+    });
+    fileInputsDiv.appendChild(input);
+  }
+}
+
+async function downloadAll(){
+  if(!selectedDate) return;
+  const dateKey = selectedDate.toISOString().split('T')[0];
+  const files = await getFilesByDate(dateKey);
+  if(files.length === 0) { alert("Bu gün için dosya yüklenmemiş."); return; }
+
+  const zip = new JSZip();
+  files.forEach(f=>{
+    zip.file(f.name, f.data);
+  });
+  zip.generateAsync({type:"blob"}).then(content=>{
+    saveAs(content, dateKey + ".zip");
+  });
+}
+
+openDB().then(()=>{
+  renderCalendar();
+});
+</script>
+</body>
+</html>
